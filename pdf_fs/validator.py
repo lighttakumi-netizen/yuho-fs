@@ -122,22 +122,39 @@ def validate_pl(table: FinancialTable) -> list[ValidationResult]:
         cogs = lookup.get("売上原価")
         gross = lookup.get("売上総利益")
         if revenue is not None and cogs is not None and gross is not None:
-            calc = revenue - cogs
-            results.append(_make_result(
-                f"[{period}] 売上高 - 売上原価 = 売上総利益",
-                calc, gross,
-                f"売上高{revenue:,} - 売上原価{cogs:,} = {calc:,} (期待: {gross:,})",
-            ))
+            # GAAP: 売上高 - 売上原価 = 売上総利益
+            # IFRS: 売上収益 + 売上原価(△) = 売上総利益（原価がマイナス値）
+            if cogs < 0:
+                # IFRS: 原価がマイナスで記録されている
+                calc = revenue + cogs
+                results.append(_make_result(
+                    f"[{period}] 売上収益 + 売上原価 = 売上総利益",
+                    calc, gross,
+                    f"売上{revenue:,} + 原価{cogs:,} = {calc:,} (期待: {gross:,})",
+                ))
+            else:
+                # GAAP: 原価がプラスで記録されている
+                calc = revenue - cogs
+                results.append(_make_result(
+                    f"[{period}] 売上高 - 売上原価 = 売上総利益",
+                    calc, gross,
+                    f"売上高{revenue:,} - 売上原価{cogs:,} = {calc:,} (期待: {gross:,})",
+                ))
 
         sga = lookup.get("販売費及び一般管理費")
         op_income = lookup.get("営業利益")
         if gross is not None and sga is not None and op_income is not None:
-            calc = gross - sga
-            results.append(_make_result(
-                f"[{period}] 売上総利益 - 販管費 = 営業利益",
-                calc, op_income,
-                f"粗利{gross:,} - 販管費{sga:,} = {calc:,} (期待: {op_income:,})",
-            ))
+            if sga < 0:
+                # IFRS: 販管費がマイナスで記録 → 中間項目が多いため粗利チェックのみ
+                pass
+            else:
+                # GAAP: 粗利 - 販管費 = 営業利益
+                calc = gross - sga
+                results.append(_make_result(
+                    f"[{period}] 売上総利益 - 販管費 = 営業利益",
+                    calc, op_income,
+                    f"粗利{gross:,} - 販管費{sga:,} = {calc:,} (期待: {op_income:,})",
+                ))
 
         tax = lookup.get("法人税、住民税及び事業税")
         deferred = lookup.get("法人税等調整額")
@@ -192,12 +209,34 @@ def validate_cf(table: FinancialTable) -> list[ValidationResult]:
 
 
 def _build_lookup(rows: list[FinancialRow], period: str) -> dict[str, int]:
-    """ラベル → 値のルックアップテーブルを構築"""
+    """ラベル → 値のルックアップテーブルを構築（IFRS/GAAP両対応）"""
     lookup = {}
     for row in rows:
         v = row.values.get(period)
         if v is not None:
             lookup[row.label] = v
+
+    # IFRS → GAAP ラベルのエイリアス（lookup にGAAP名でもアクセスできるようにする）
+    _aliases = {
+        # BS
+        "負債純資産合計": ["負債及び資本合計"],
+        "固定資産合計": ["非流動資産合計"],
+        "固定負債合計": ["非流動負債合計"],
+        "純資産合計": ["資本合計"],
+        # PL
+        "売上高": ["売上収益"],
+        # CF
+        "現金及び現金同等物の増減額（△は減少）": [
+            "現金及び現金同等物の増減額(△は減少)",
+        ],
+    }
+    for gaap_name, ifrs_names in _aliases.items():
+        if gaap_name not in lookup:
+            for ifrs_name in ifrs_names:
+                if ifrs_name in lookup:
+                    lookup[gaap_name] = lookup[ifrs_name]
+                    break
+
     return lookup
 
 

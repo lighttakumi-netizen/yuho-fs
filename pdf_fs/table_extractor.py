@@ -35,13 +35,28 @@ def extract_financial_tables(
     """
     指定ページからテーブルを抽出し、FinancialTable として返す。
 
-    精度向上のための工夫:
-    1. △ / ▲ / () をマイナス値として正規化
-    2. ※注釈番号を除去
-    3. − / ー / ─ をNone（データなし）として処理
-    4. カンマ区切り数値を正確にパース
-    5. セクション見出しと合計行を識別
+    2段階戦略:
+    1. pdfplumber のテーブル抽出を試行（日本基準でうまくいく）
+    2. 抽出結果が少ない場合、テキストベース解析にフォールバック（IFRS対応）
     """
+    # まず pdfplumber テーブル抽出を試行
+    result = _extract_via_tables(pdf, page_indices, statement_type)
+
+    # 行数が少なすぎる場合はテキストベースにフォールバック
+    if result is None or len(result.rows) < 5:
+        text_result = _extract_via_text(pdf, page_indices, statement_type)
+        if text_result and len(text_result.rows) > (len(result.rows) if result else 0):
+            return text_result
+
+    return result
+
+
+def _extract_via_tables(
+    pdf: pdfplumber.PDF,
+    page_indices: list[int],
+    statement_type: str,
+) -> Optional[FinancialTable]:
+    """pdfplumber テーブル抽出（日本基準向け）"""
     all_table_rows = []
     unit = "百万円"
     period_labels = []
@@ -55,7 +70,6 @@ def extract_financial_tables(
             if not table or len(table) < 2:
                 continue
 
-            # ヘッダー解析
             for row in table:
                 if row and any("単位" in (c or "") for c in row):
                     unit = _extract_unit(row)
@@ -64,25 +78,18 @@ def extract_financial_tables(
                     period_labels, period_dates = _parse_period_header(row)
                     continue
 
-                # データ行
                 all_table_rows.append(row)
 
     if not all_table_rows or not period_labels:
         return None
 
-    # 行をパース
     rows = []
     for raw_row in all_table_rows:
         parsed = _parse_data_row(raw_row, period_labels, unit)
         if parsed:
             rows.append(parsed)
 
-    title = {
-        "bs": "連結貸借対照表",
-        "pl": "連結損益計算書",
-        "ci": "連結包括利益計算書",
-        "cf": "連結キャッシュ・フロー計算書",
-    }.get(statement_type, statement_type)
+    title = _statement_title(statement_type)
 
     return FinancialTable(
         title=title,
@@ -91,6 +98,254 @@ def extract_financial_tables(
         unit=unit,
         rows=rows,
     )
+
+
+def _normalize_digits(text: str) -> str:
+    """全角数字→半角数字に変換"""
+    trans = str.maketrans("０１２３４５６７８９", "0123456789")
+    return text.translate(trans)
+
+
+def _extract_via_text(
+    pdf: pdfplumber.PDF,
+    page_indices: list[int],
+    statement_type: str,
+) -> Optional[FinancialTable]:
+    """
+    テキストベース解析（IFRS等、テーブル抽出が失敗する場合のフォールバック）。
+
+    行パターン: "勘定科目名 [注記番号...] 前期値 当期値"
+    注記番号は単独の数字(1-2桁)がスペース区切りで並ぶ。
+    値はカンマ区切り数値 or △付き数値。
+    """
+    unit = "百万円"
+    period_labels = []
+    period_dates = []
+    rows = []
+
+    # 数値パターン: カンマ区切り数値（△付きも含む）
+    NUM_PAT = r"[△▲]?\d{1,3}(?:,\d{3})*"
+    # 行末の2値パターン: "前期値 当期値"
+    TWO_VALUES_PAT = re.compile(
+        rf"({NUM_PAT})\s+({NUM_PAT})\s*$"
+    )
+    # 行末の1値パターン（CF等で1期分しかない行対応）
+    ONE_VALUE_PAT = re.compile(
+        rf"({NUM_PAT})\s*$"
+    )
+    # ヘッダー・スキップパターン
+    SKIP_PAT = re.compile(
+        r"^(EDINET|有価証券報告書|.*株式会社|[\d/]+$)"
+    )
+    # 丸数字見出し（①【連結財政状態計算書】等）は財務諸表タイトルとしてスキップ
+    SECTION_TITLE_PAT = re.compile(
+        r"^[①②③④⑤]?\s*【.*】"
+    )
+
+    # まず全ページのテキストを結合して期間ヘッダーを先に検出
+    all_lines = []
+    for page_idx in page_indices:
+        page = pdf.pages[page_idx]
+        text = _normalize_digits(page.extract_text() or "")
+        all_lines.extend(text.split("\n"))
+
+    # --- Phase 1: 期間ラベル検出 ---
+    for i, line in enumerate(all_lines):
+        line_s = line.strip()
+
+        # 単位検出
+        if "単位" in line_s:
+            if "千円" in line_s:
+                unit = "千円"
+            continue
+
+        # 期間ヘッダー行を検出
+        if "連結会計年度" in line_s or "事業年度" in line_s:
+            # ヘッダー周辺のテキストを集約（最大5行先まで）
+            header_block = line_s
+            for j in range(i + 1, min(i + 5, len(all_lines))):
+                next_line = all_lines[j].strip()
+                # データ行に到達したら終了
+                if re.search(r"\d{1,3}(?:,\d{3})+", next_line) and "年" not in next_line:
+                    break
+                header_block += " " + next_line
+
+            # PL/CF: 「自...至...」パターンがある場合は「至」の日付を使用
+            ato_dates = re.findall(r"至\s*(\d{4})年\s*(\d{1,2})月", header_block)
+            if ato_dates:
+                for y, m in ato_dates:
+                    label = f"{y}/{m}"
+                    if label not in period_labels:
+                        period_labels.append(label)
+                        period_dates.append(label)
+                continue
+
+            # BS: 時点の日付（「自至」がない）
+            dates = re.findall(r"[(（]?\s*(\d{4})年\s*(\d{1,2})月", header_block)
+            if dates:
+                for y, m in dates:
+                    label = f"{y}/{m}"
+                    if label not in period_labels:
+                        period_labels.append(label)
+                        period_dates.append(label)
+            continue
+
+    # --- Phase 2: データ行解析 ---
+    for line in all_lines:
+        line_s = line.strip()
+        if not line_s:
+            continue
+
+        # スキップ行
+        if SKIP_PAT.match(line_s):
+            continue
+        if SECTION_TITLE_PAT.match(line_s):
+            continue
+        # 「数字 【...】」パターン（"1 【連結財務諸表等】"等）
+        if re.match(r"^\d+\s*【", line_s):
+            continue
+        if "単位" in line_s:
+            continue
+        if "連結会計年度" in line_s or "事業年度" in line_s:
+            continue
+        # 注記番号ヘッダー行
+        if line_s == "注記番号" or line_s.startswith("注記番号"):
+            continue
+        # ページ番号行
+        if re.match(r"^\d+/\d+$", line_s):
+            continue
+        # 注記番号のみの行（数字とスペースだけ）
+        if re.match(r"^[\d\s]+$", line_s) and len(line_s) < 20:
+            continue
+        # 日付行（期間ヘッダーの続き）— 「自/至 YYYY年」パターン
+        if re.match(r"^[(（]?\s*(自|至)\s*\d{4}年", line_s):
+            continue
+        if re.match(r"^至\s*\d{4}年", line_s):
+            continue
+        # 括弧付き日付行 "(2023年3月31日)"
+        if re.match(r"^[(（]\d{4}年", line_s):
+            continue
+        # 「１株当たり」等の参考情報行はスキップ
+        if "1株当たり" in line_s:
+            continue
+        # EPS関連行（改行で分割された「1株当たり当期利益（円）」等）
+        if re.match(r"^(基本的|希薄化後)?.*当期利益\s*[(（]円[)）]", line_s):
+            continue
+        # 「連結財務諸表」等のメタ行
+        if re.match(r"^[(（]\d+[)）]\s*【", line_s):
+            continue
+
+        # 値を持つ行の解析
+        m = TWO_VALUES_PAT.search(line_s)
+        if m:
+            val1_str = m.group(1)
+            val2_str = m.group(2)
+            label_part = line_s[:m.start()].strip()
+
+            # ラベルから注記番号を除去
+            label = _strip_note_numbers(label_part)
+            if not label:
+                continue
+
+            depth = _estimate_depth_from_label(label)
+            is_total = _is_total_row(label)
+
+            values = {}
+            if len(period_labels) >= 2:
+                values[period_labels[0]] = _parse_number(val1_str, unit)
+                values[period_labels[1]] = _parse_number(val2_str, unit)
+            elif len(period_labels) == 1:
+                values[period_labels[0]] = _parse_number(val2_str, unit)
+
+            rows.append(FinancialRow(
+                label=label,
+                values=values,
+                depth=depth,
+                is_header=False,
+                is_total=is_total,
+            ))
+        else:
+            # 値がない行 = セクション見出し
+            label = line_s.strip()
+            # 注記番号のみの行を除外
+            if re.match(r"^[\d\s]+$", label):
+                continue
+            # 短すぎる行を除外
+            if not label or len(label) <= 1:
+                continue
+            # 「連結」「(1)」等のメタ行を除外
+            if re.match(r"^[(（]\d+[)）]", label):
+                continue
+
+            depth = _estimate_depth_from_label(label)
+            rows.append(FinancialRow(
+                label=label,
+                values={p: None for p in period_labels},
+                depth=depth,
+                is_header=True,
+                is_total=False,
+            ))
+
+    if not rows or not period_labels:
+        return None
+
+    title = _statement_title(statement_type)
+
+    return FinancialTable(
+        title=title,
+        period_labels=period_labels,
+        period_dates=period_dates,
+        unit=unit,
+        rows=rows,
+    )
+
+
+def _strip_note_numbers(text: str) -> str:
+    """ラベル末尾の注記番号（1-2桁の数字の並び）を除去"""
+    # 末尾から連続する数字+スペースを除去: "現金及び現金同等物 8 32" → "現金及び現金同等物"
+    text = re.sub(r"(\s+\d{1,2})+\s*$", "", text).strip()
+    return text
+
+
+def _estimate_depth_from_label(label: str) -> int:
+    """IFRS対応: ラベルからインデント深度を推定"""
+    clean = label.strip()
+
+    # 大分類（depth=0）
+    top_sections = ["資産", "負債及び資本", "負債", "資本"]
+    if clean in top_sections:
+        return 0
+
+    # 中分類（depth=1）
+    mid_sections = [
+        "流動資産", "非流動資産", "流動負債", "非流動負債",
+        "営業活動によるキャッシュ・フロー",
+        "投資活動によるキャッシュ・フロー",
+        "財務活動によるキャッシュ・フロー",
+    ]
+    if clean in mid_sections:
+        return 1
+
+    # 合計行
+    if "合計" in clean:
+        if any(k in clean for k in ["資産合計", "負債合計", "資本合計", "負債及び資本合計"]):
+            return 0
+        if any(k in clean for k in ["流動資産合計", "非流動資産合計", "流動負債合計", "非流動負債合計"]):
+            return 1
+        return 1
+
+    # それ以外は detail（depth=2）
+    return 2
+
+
+def _statement_title(statement_type: str) -> str:
+    """statement_type → 日本語タイトル"""
+    return {
+        "bs": "連結貸借対照表",
+        "pl": "連結損益計算書",
+        "ci": "連結包括利益計算書",
+        "cf": "連結キャッシュ・フロー計算書",
+    }.get(statement_type, statement_type)
 
 
 def _extract_unit(row: list) -> str:
