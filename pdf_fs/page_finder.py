@@ -1,8 +1,10 @@
 """有報PDFから連結財務諸表のページを特定する"""
 
+from __future__ import annotations
+
 import re
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Union
 
 import pdfplumber
 
@@ -91,7 +93,7 @@ def _find_keiri_section(pdf: pdfplumber.PDF) -> Optional[int]:
 def _expand_multipage(
     pdf: pdfplumber.PDF,
     start_pages: list[int],
-    end_keywords: str | list[str],
+    end_keywords: Union[str, list[str]],
 ) -> list[int]:
     """
     財務諸表が複数ページにまたがる場合、続きのページを追加。

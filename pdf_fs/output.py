@@ -1,5 +1,7 @@
 """CSV / Excel 出力"""
 
+from __future__ import annotations
+
 import csv
 import os
 from typing import Optional

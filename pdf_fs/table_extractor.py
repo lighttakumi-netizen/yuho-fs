@@ -1,5 +1,7 @@
 """PDFテーブルからの数値抽出と正規化"""
 
+from __future__ import annotations
+
 import re
 from dataclasses import dataclass, field
 from typing import Optional
